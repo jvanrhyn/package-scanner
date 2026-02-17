@@ -27,20 +27,20 @@ func NewController(config *cli.Config) *Controller {
 
 	controller := &Controller{
 		config:    config,
-		osvClient: osv.NewClient(config.OSVAPI),
+		osvClient: osv.NewClient(config.API.OSVAPI),
 		reporter:  reporting.NewReporter(logger),
 		logger:    logger,
 	}
 
 	// Initialize database if needed
-	if config.UseDB {
+	if config.DB.Use {
 		dbConfig := db.Config{
-			Host:     config.DBHost,
-			Port:     config.DBPort,
-			User:     config.DBUser,
-			Password: config.DBPassword,
-			DBName:   config.DBName,
-			SSLMode:  config.DBSSLMode,
+			Host:     config.DB.Host,
+			Port:     config.DB.Port,
+			User:     config.DB.User,
+			Password: config.DB.Password,
+			DBName:   config.DB.Name,
+			SSLMode:  config.DB.SSLMode,
 		}
 
 		var err error
@@ -70,7 +70,7 @@ func (c *Controller) Close() {
 // Run executes the scanning operation based on the current configuration
 func (c *Controller) Run() {
 	// Check if we're in directory scanning mode
-	if c.config.DirectoryPath != "" && c.config.FileExtension != "" {
+	if c.config.Scan.DirectoryPath != "" && c.config.Scan.FileExtension != "" {
 		c.runDirectoryScan()
 	} else {
 		c.runSinglePackageScan()
@@ -81,14 +81,14 @@ func (c *Controller) Run() {
 func (c *Controller) runSinglePackageScan() {
 	// Log query information with structured fields instead of format strings
 	c.logger.Info("Querying OSV API for package",
-		"name", c.config.PackageName,
-		"version", c.config.PackageVersion,
-		"ecosystem", c.config.PackageEcosystem)
+		"name", c.config.Scan.PackageName,
+		"version", c.config.Scan.PackageVersion,
+		"ecosystem", c.config.Scan.PackageEcosystem)
 
 	results, body, err := c.osvClient.QueryPackage(
-		c.config.PackageName,
-		c.config.PackageVersion,
-		c.config.PackageEcosystem,
+		c.config.Scan.PackageName,
+		c.config.Scan.PackageVersion,
+		c.config.Scan.PackageEcosystem,
 	)
 
 	if err != nil {
@@ -97,14 +97,14 @@ func (c *Controller) runSinglePackageScan() {
 	}
 
 	// Display results
-	c.reporter.DisplayResults(results, c.config.PackageName)
+	c.reporter.DisplayResults(results, c.config.Scan.PackageName)
 
 	// Save to database if requested AND vulnerabilities were found
-	if c.config.UseDB && c.dbInstance != nil && len(results.Vulnerabilities) > 0 {
+	if c.config.DB.Use && c.dbInstance != nil && len(results.Vulnerabilities) > 0 {
 		err = c.dbInstance.SaveVulnerabilityResults(
-			c.config.PackageName,
-			c.config.PackageEcosystem,
-			c.config.PackageVersion,
+			c.config.Scan.PackageName,
+			c.config.Scan.PackageEcosystem,
+			c.config.Scan.PackageVersion,
 			results.Vulnerabilities,
 			body,
 		)
@@ -115,9 +115,9 @@ func (c *Controller) runSinglePackageScan() {
 		}
 
 		c.logger.Info("Results saved to database",
-			"packageName", c.config.PackageName,
+			"packageName", c.config.Scan.PackageName,
 			"vulnerabilitiesCount", len(results.Vulnerabilities))
-	} else if c.config.UseDB && len(results.Vulnerabilities) == 0 {
+	} else if c.config.DB.Use && len(results.Vulnerabilities) == 0 {
 		c.logger.Info("No vulnerabilities found. Nothing saved to database.")
 	}
 
@@ -132,13 +132,13 @@ func (c *Controller) runSinglePackageScan() {
 
 // runDirectoryScan scans a directory for packages and checks their vulnerabilities
 func (c *Controller) runDirectoryScan() {
-	c.reporter.DisplayDirectoryScanStart(c.config.DirectoryPath, c.config.FileExtension)
+	c.reporter.DisplayDirectoryScanStart(c.config.Scan.DirectoryPath, c.config.Scan.FileExtension)
 
 	// Create scanner with the logger
-	packageScanner := NewPackageScanner(c.config.FileExtension, c.config.PackageEcosystem, c.logger)
+	packageScanner := NewPackageScanner(c.config.Scan.FileExtension, c.config.Scan.PackageEcosystem, c.logger)
 
 	// Scan directory
-	packages, err := packageScanner.ScanDirectory(c.config.DirectoryPath)
+	packages, err := packageScanner.ScanDirectory(c.config.Scan.DirectoryPath)
 	if err != nil {
 		c.logger.Error("Error scanning directory", "error", err)
 		os.Exit(1)
@@ -147,7 +147,7 @@ func (c *Controller) runDirectoryScan() {
 	c.reporter.DisplayPackagesFound(len(packages))
 
 	// Create a semaphore to limit concurrency
-	sem := make(chan bool, c.config.Concurrency)
+	sem := make(chan bool, c.config.Scan.Concurrency)
 	var wg sync.WaitGroup
 
 	// Process each package file
@@ -172,7 +172,7 @@ func (c *Controller) runDirectoryScan() {
 			c.reporter.DisplayResults(results, pkg.Name)
 
 			// Save to database if requested AND vulnerabilities were found
-			if c.config.UseDB && c.dbInstance != nil && len(results.Vulnerabilities) > 0 {
+			if c.config.DB.Use && c.dbInstance != nil && len(results.Vulnerabilities) > 0 {
 				err = c.dbInstance.SaveVulnerabilityResults(
 					pkg.Name,
 					pkg.Ecosystem,
@@ -186,7 +186,7 @@ func (c *Controller) runDirectoryScan() {
 				} else {
 					c.reporter.DisplayInfo("Results for %s@%s saved to database.", pkg.Name, pkg.Version)
 				}
-			} else if c.config.UseDB && len(results.Vulnerabilities) == 0 {
+			} else if c.config.DB.Use && len(results.Vulnerabilities) == 0 {
 				c.reporter.DisplayInfo("No vulnerabilities found for %s@%s. Nothing saved to database.", pkg.Name, pkg.Version)
 			}
 		}(pkg)
