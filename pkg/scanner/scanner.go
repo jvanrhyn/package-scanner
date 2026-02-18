@@ -10,6 +10,15 @@ import (
 	"strings"
 )
 
+// Pre-compiled regexes to avoid recompilation per file (performance)
+var (
+	nugetVersionRegex   = regexp.MustCompile(`^\d+(\.\d+)+(-[a-zA-Z0-9.-]+)?$`)
+	nugetDigitRegex     = regexp.MustCompile(`^\d+`)
+	npmVersionRegex     = regexp.MustCompile(`-(\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?)$`)
+	javaVersionRegex    = regexp.MustCompile(`-(\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?)`)
+	genericVersionRegex = regexp.MustCompile(`(\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?)$`)
+)
+
 // PackageInfo represents extracted package information
 type PackageInfo struct {
 	Name      string
@@ -147,10 +156,6 @@ func parseNuGetPackage(filename string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid NuGet package filename format: %s", filename)
 	}
 
-	// Define regex for version pattern that matches common NuGet version formats
-	// This pattern looks for sequences like: 1.0, 1.0.0, 1.0.0.0, 1.0-beta, etc.
-	versionRegex := regexp.MustCompile(`^\d+(\.\d+)+(-[a-zA-Z0-9.-]+)?$`)
-
 	// Find the starting index of the version
 	// We need to identify where the package name ends and the version begins
 	versionStartIndex := -1
@@ -159,7 +164,7 @@ func parseNuGetPackage(filename string) (string, string, error) {
 	// We're looking for the longest consecutive sequence of version-like segments
 	for i := len(parts) - 1; i >= 0; i-- {
 		// Check if this part could be the start of a version
-		if versionRegex.MatchString(strings.Join(parts[i:], ".")) {
+		if nugetVersionRegex.MatchString(strings.Join(parts[i:], ".")) {
 			versionStartIndex = i
 		} else if versionStartIndex != -1 {
 			// If we've already found a version start and this part doesn't match,
@@ -172,7 +177,7 @@ func parseNuGetPackage(filename string) (string, string, error) {
 	if versionStartIndex == -1 {
 		// Try a more lenient approach - look for any segment that starts with a number
 		for i := len(parts) - 1; i >= 0; i-- {
-			if regexp.MustCompile(`^\d+`).MatchString(parts[i]) {
+			if nugetDigitRegex.MatchString(parts[i]) {
 				versionStartIndex = i
 				break
 			}
@@ -206,8 +211,7 @@ func parseNpmPackage(filename string) (string, string, error) {
 	base = strings.TrimSuffix(strings.TrimSuffix(base, ".tar.gz"), ".TAR.GZ")
 
 	// NPM packages often use format package-name-version.tgz
-	versionRegex := regexp.MustCompile(`-(\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?)$`)
-	matches := versionRegex.FindStringSubmatch(base)
+	matches := npmVersionRegex.FindStringSubmatch(base)
 
 	if len(matches) < 2 {
 		return "", "", fmt.Errorf("could not extract version from npm package: %s", filename)
@@ -248,8 +252,7 @@ func parseJavaPackage(filename string) (string, string, error) {
 	base := strings.TrimSuffix(strings.TrimSuffix(filename, ".jar"), ".JAR")
 
 	// Try to find version pattern in the name
-	versionRegex := regexp.MustCompile(`-(\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?)`)
-	matches := versionRegex.FindStringSubmatch(base)
+	matches := javaVersionRegex.FindStringSubmatch(base)
 
 	if len(matches) < 2 {
 		return "", "", fmt.Errorf("could not extract version from Java package: %s", filename)
@@ -274,14 +277,13 @@ func parseGenericPackage(filename string) (string, string, error) {
 
 	// Try common separators and patterns
 	separators := []string{"-", "_", "."}
-	versionRegex := regexp.MustCompile(`(\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?)$`)
 
 	for _, sep := range separators {
 		parts := strings.Split(base, sep)
 		if len(parts) >= 2 {
 			// Try to find a version-like string in the last part
 			lastPart := parts[len(parts)-1]
-			if versionRegex.MatchString(lastPart) {
+			if genericVersionRegex.MatchString(lastPart) {
 				return strings.Join(parts[:len(parts)-1], sep), lastPart, nil
 			}
 		}

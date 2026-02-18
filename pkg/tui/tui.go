@@ -62,6 +62,7 @@ type keyMap struct {
 	Submit        key.Binding
 	ToggleMode    key.Binding
 	ToggleOptions key.Binding
+	ToggleDB      key.Binding
 	Quit          key.Binding
 }
 
@@ -87,6 +88,10 @@ func defaultKeyMap() keyMap {
 		ToggleOptions: key.NewBinding(
 			key.WithKeys("ctrl+o"),
 			key.WithHelp("ctrl+o", "toggle advanced options"),
+		),
+		ToggleDB: key.NewBinding(
+			key.WithKeys("ctrl+d"),
+			key.WithHelp("ctrl+d", "toggle DB save"),
 		),
 		Quit: key.NewBinding(
 			key.WithKeys("ctrl+c", "esc"),
@@ -115,7 +120,7 @@ type Model struct {
 
 // ShortHelp returns keybindings to be shown in the mini help view.
 func (k keyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Next, k.Prev, k.Submit, k.ToggleMode, k.ToggleOptions, k.Quit}
+	return []key.Binding{k.Next, k.Prev, k.Submit, k.ToggleMode, k.ToggleOptions, k.ToggleDB, k.Quit}
 }
 
 // FullHelp returns keybindings for the expanded help view.
@@ -384,6 +389,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Toggle advanced options visibility
 			m.showAdvanced = !m.showAdvanced
 
+		case key.Matches(msg, m.keys.ToggleDB):
+			// Toggle database save on/off independently
+			m.config.UseDB = !m.config.UseDB
+
 		case key.Matches(msg, m.keys.Next):
 			m.nextInput()
 
@@ -571,10 +580,9 @@ func (m *Model) updateConfig() {
 		}
 	}
 
-	// Update DB config
+	// Update DB config from inputs (UseDB is toggled independently via ctrl+d)
 	if m.showAdvanced {
 		if len(m.dbInputs) >= 6 {
-			m.config.UseDB = true // If they're in advanced mode and submitting, assume DB usage
 			m.config.DBHost = m.dbInputs[0].Value()
 			if port, err := strconv.Atoi(m.dbInputs[1].Value()); err == nil {
 				m.config.DBPort = port
@@ -601,10 +609,8 @@ func (m *Model) updateConfig() {
 			m.config.LogLevel = m.logInputs[4].Value()
 			m.config.LogFormat = m.logInputs[5].Value()
 		}
-	} else {
-		// If not showing advanced options, disable DB usage
-		m.config.UseDB = false
 	}
+	// UseDB state is controlled solely by ctrl+d toggle
 }
 
 // View renders the current UI state
@@ -636,6 +642,13 @@ func (m Model) View() string {
 	s += renderInputGroup(m)
 
 	// Show advanced options if toggled
+	// Show DB toggle state
+	dbStatus := "OFF"
+	if m.config.UseDB {
+		dbStatus = "ON"
+	}
+	s += "\n" + statusMessageStyle.Render(fmt.Sprintf("Save to DB: %s (Press Ctrl+D to toggle)", dbStatus)) + "\n"
+
 	if m.showAdvanced {
 		// Database section
 		s += "\n" + sectionStyle.Render(" Database Configuration ") + "\n\n"

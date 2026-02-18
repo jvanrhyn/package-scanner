@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"log/slog"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/squarehole/package-scanner/pkg/cli"
@@ -35,10 +38,16 @@ var scanCmd = &cobra.Command{
 		}
 		logger.Info("Starting scan via CLI")
 
-		controller := scanner.NewController(cfg)
+		controller, err := scanner.NewController(cfg)
+		if err != nil {
+			return err
+		}
 		defer controller.Close()
-		controller.Run()
-		return nil
+
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+
+		return controller.Run(ctx)
 	},
 }
 

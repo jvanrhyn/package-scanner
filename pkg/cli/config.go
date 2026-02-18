@@ -3,12 +3,14 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/squarehole/package-scanner/pkg/tui"
 	yaml "gopkg.in/yaml.v3"
 )
@@ -59,15 +61,15 @@ type Config struct {
 
 // Default values
 const (
-	DefaultPackageName    = "Microsoft.AspNetCore.Identity"
-	DefaultPackageVersion = "2.3.0"
+	DefaultPackageName    = "" // No default — user must provide a package or directory
+	DefaultPackageVersion = ""
 	DefaultEcosystem      = "NuGet"
 	DefaultConcurrency    = 5
 	DefaultDBHost         = "localhost"
 	DefaultDBPort         = 5432
 	DefaultDBUser         = "postgres"
 	DefaultDBName         = "package_scanner"
-	DefaultDBSSLMode      = "disable"
+	DefaultDBSSLMode      = "require" // Secure by default; use "disable" only explicitly
 	DefaultOSVAPI         = "https://api.osv.dev/v1/query"
 	DefaultLogToFile      = true
 	DefaultLogFilePath    = "logs/package-scanner.log"
@@ -79,12 +81,147 @@ const (
 	DefaultLogFormat      = "json"
 )
 
+// resolveString returns the appropriate string value based on precedence:
+// CLI flag (if changed) > config file > default (from flag)
+func resolveString(flags *pflag.FlagSet, flagName string, fileVal string) string {
+	flagVal, _ := flags.GetString(flagName)
+	if flags.Changed(flagName) {
+		return strings.TrimSpace(flagVal)
+	}
+	if fileVal != "" {
+		return fileVal
+	}
+	return flagVal
+}
+
+// resolveInt returns the appropriate int value based on precedence
+func resolveInt(flags *pflag.FlagSet, flagName string, fileVal int) int {
+	flagVal, _ := flags.GetInt(flagName)
+	if flags.Changed(flagName) {
+		return flagVal
+	}
+	if fileVal != 0 {
+		return fileVal
+	}
+	return flagVal
+}
+
+// resolveBool returns the appropriate bool value based on precedence
+func resolveBool(flags *pflag.FlagSet, flagName string, fileVal bool) bool {
+	flagVal, _ := flags.GetBool(flagName)
+	if flags.Changed(flagName) {
+		return flagVal
+	}
+	if fileVal {
+		return fileVal
+	}
+	return flagVal
+}
+
+// resolveDBPassword resolves the database password using the precedence:
+// --db-password flag > --db-password-file flag > config file password > config file password_file > env default
+func resolveDBPassword(flags *pflag.FlagSet, fileCfg DBConfig) (string, error) {
+	if flags.Changed("db-password") {
+		pw, _ := flags.GetString("db-password")
+		return pw, nil
+	}
+
+	if flags.Changed("db-password-file") {
+		path, _ := flags.GetString("db-password-file")
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("error reading db-password-file: %w", err)
+		}
+		return strings.TrimSpace(string(content)), nil
+	}
+
+	if fileCfg.Password != "" {
+		return fileCfg.Password, nil
+	}
+
+	if fileCfg.PasswordFile != "" {
+		content, err := os.ReadFile(fileCfg.PasswordFile)
+		if err != nil {
+			return "", fmt.Errorf("error reading db-password-file from config file: %w", err)
+		}
+		return strings.TrimSpace(string(content)), nil
+	}
+
+	pw, _ := flags.GetString("db-password")
+	return pw, nil
+}
+
+// loadConfigFile reads and parses a YAML config file if the path is non-empty
+func loadConfigFile(path string) (Config, error) {
+	var cfg Config
+	if path == "" {
+		return cfg, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, fmt.Errorf("error reading config file %s: %w", path, err)
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("error parsing config file %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// mergeFlags populates a Config from flags and a file-based Config using precedence rules
+func mergeFlags(flags *pflag.FlagSet, fileCfg Config) (*Config, error) {
+	config := &Config{}
+
+	// Scan
+	config.Scan.PackageName = resolveString(flags, "package", fileCfg.Scan.PackageName)
+	config.Scan.PackageVersion = resolveString(flags, "version", fileCfg.Scan.PackageVersion)
+	config.Scan.PackageEcosystem = resolveString(flags, "ecosystem", fileCfg.Scan.PackageEcosystem)
+	config.Scan.DirectoryPath = resolveString(flags, "dir", fileCfg.Scan.DirectoryPath)
+	config.Scan.FileExtension = resolveString(flags, "ext", fileCfg.Scan.FileExtension)
+	config.Scan.Concurrency = resolveInt(flags, "concurrency", fileCfg.Scan.Concurrency)
+
+	// DB
+	config.DB.Host = resolveString(flags, "db-host", fileCfg.DB.Host)
+	config.DB.Port = resolveInt(flags, "db-port", fileCfg.DB.Port)
+	config.DB.User = resolveString(flags, "db-user", fileCfg.DB.User)
+	config.DB.Name = resolveString(flags, "db-name", fileCfg.DB.Name)
+	config.DB.SSLMode = resolveString(flags, "db-sslmode", fileCfg.DB.SSLMode)
+	config.DB.Use = resolveBool(flags, "save-db", fileCfg.DB.Use)
+
+	pw, err := resolveDBPassword(flags, fileCfg.DB)
+	if err != nil {
+		return nil, err
+	}
+	config.DB.Password = pw
+
+	// API
+	config.API.OSVAPI = resolveString(flags, "osv-api", fileCfg.API.OSVAPI)
+
+	// Logging
+	config.Log.ToFile = resolveBool(flags, "log-to-file", fileCfg.Log.ToFile)
+	config.Log.FilePath = resolveString(flags, "log-file", fileCfg.Log.FilePath)
+	config.Log.MaxSize = resolveInt(flags, "log-max-size", fileCfg.Log.MaxSize)
+	config.Log.MaxBackups = resolveInt(flags, "log-max-backups", fileCfg.Log.MaxBackups)
+	config.Log.MaxAge = resolveInt(flags, "log-max-age", fileCfg.Log.MaxAge)
+	config.Log.Compress = resolveBool(flags, "log-compress", fileCfg.Log.Compress)
+	config.Log.Level = resolveString(flags, "log-level", fileCfg.Log.Level)
+	config.Log.Format = resolveString(flags, "log-format", fileCfg.Log.Format)
+
+	// Normalize log file path
+	if config.Log.FilePath != "" {
+		config.Log.FilePath = filepath.Clean(config.Log.FilePath)
+	}
+
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+
+	return config, nil
+}
+
 // NewConfig creates a new configuration by parsing command-line flags
 // and environment variables. It accepts an args array so it can be
 // parsed and tested without relying on package-global flags.
 func NewConfig(args []string) (*Config, error) {
-	config := &Config{}
-
 	// Use a FlagSet to avoid side effects in tests
 	cmd := &cobra.Command{
 		Use:   "package-scanner",
@@ -94,42 +231,40 @@ func NewConfig(args []string) (*Config, error) {
 		},
 	}
 	flags := cmd.Flags()
-	// Define command line flags for OSV query
-	packageVersion := flags.String("version", DefaultPackageVersion, "The package version to query")
-	packageName := flags.String("package", DefaultPackageName, "The package name to query")
-	packageEcosystem := flags.String("ecosystem", DefaultEcosystem, "The package ecosystem (npm, NuGet, PyPI, etc.)")
 
-	// Define flags for directory scanning mode
-	dirPath := flags.String("dir", "", "Directory path to scan for package files")
-	fileExt := flags.String("ext", "", "File extension to scan for (e.g., nupkg, tgz)")
-	concurrency := flags.Int("concurrency", DefaultConcurrency, "Number of concurrent API requests when scanning a directory")
+	// Scan / package selection
+	flags.String("package", DefaultPackageName, "The package name to query")
+	flags.String("version", DefaultPackageVersion, "The package version to query")
+	flags.String("ecosystem", DefaultEcosystem, "The package ecosystem (npm, NuGet, PyPI, etc.)")
+	flags.String("dir", "", "Directory path to scan for package files")
+	flags.String("ext", "", "File extension to scan for (e.g., nupkg, tgz)")
+	flags.Int("concurrency", DefaultConcurrency, "Number of concurrent API requests when scanning a directory")
 
-	// Define database connection flags - use environment variables as defaults
-	dbHost := flags.String("db-host", getEnvWithDefault("DB_HOST", DefaultDBHost), "PostgreSQL database host")
-	dbPort := flags.Int("db-port", getEnvIntWithDefault("DB_PORT", DefaultDBPort), "PostgreSQL database port")
-	dbUser := flags.String("db-user", getEnvWithDefault("DB_USER", DefaultDBUser), "PostgreSQL database user")
-	dbPassword := flags.String("db-password", getEnvWithDefault("DB_PASSWORD", ""), "PostgreSQL database password")
-	dbPasswordFile := flags.String("db-password-file", getEnvWithDefault("DB_PASSWORD_FILE", ""), "Path to a file containing the DB password, if preferred to env")
-	dbName := flags.String("db-name", getEnvWithDefault("DB_NAME", DefaultDBName), "PostgreSQL database name")
-	dbSSLMode := flags.String("db-sslmode", getEnvWithDefault("DB_SSL_MODE", DefaultDBSSLMode), "PostgreSQL SSL mode (disable, require, verify-ca, verify-full)")
+	// Database
+	flags.String("db-host", getEnvWithDefault("DB_HOST", DefaultDBHost), "PostgreSQL database host")
+	flags.Int("db-port", getEnvIntWithDefault("DB_PORT", DefaultDBPort), "PostgreSQL database port")
+	flags.String("db-user", getEnvWithDefault("DB_USER", DefaultDBUser), "PostgreSQL database user")
+	flags.String("db-password", getEnvWithDefault("DB_PASSWORD", ""), "PostgreSQL database password")
+	flags.String("db-password-file", getEnvWithDefault("DB_PASSWORD_FILE", ""), "Path to a file containing the DB password")
+	flags.String("db-name", getEnvWithDefault("DB_NAME", DefaultDBName), "PostgreSQL database name")
+	flags.String("db-sslmode", getEnvWithDefault("DB_SSL_MODE", DefaultDBSSLMode), "PostgreSQL SSL mode (disable, require, verify-ca, verify-full)")
+	flags.Bool("save-db", getEnvBoolWithDefault("USE_DB", false), "Save results to PostgreSQL database")
 
-	useDb := flags.Bool("save-db", getEnvBoolWithDefault("USE_DB", false), "Save results to PostgreSQL database")
-
-	// API options
-	osvAPI := flags.String("osv-api", getEnvWithDefault("OSV_API_URL", DefaultOSVAPI), "OSV API URL")
+	// API
+	flags.String("osv-api", getEnvWithDefault("OSV_API_URL", DefaultOSVAPI), "OSV API URL")
 
 	// Config file
-	configFilePath := flags.String("config-file", getEnvWithDefault("CONFIG_FILE", ""), "Path to YAML/JSON configuration file")
+	flags.String("config-file", getEnvWithDefault("CONFIG_FILE", ""), "Path to YAML/JSON configuration file")
 
-	// Logging options
-	logToFile := flags.Bool("log-to-file", getEnvBoolWithDefault("LOG_TO_FILE", DefaultLogToFile), "Whether to log to file (in addition to stdout)")
-	logFilePath := flags.String("log-file", getEnvWithDefault("LOG_FILE_PATH", DefaultLogFilePath), "Log file path")
-	logMaxSize := flags.Int("log-max-size", getEnvIntWithDefault("LOG_MAX_SIZE", DefaultLogMaxSize), "Maximum size of log file in MB before rotation")
-	logMaxBackups := flags.Int("log-max-backups", getEnvIntWithDefault("LOG_MAX_BACKUPS", DefaultLogMaxBackups), "Maximum number of log files to keep")
-	logMaxAge := flags.Int("log-max-age", getEnvIntWithDefault("LOG_MAX_AGE", DefaultLogMaxAge), "Maximum age of log files in days")
-	logCompress := flags.Bool("log-compress", getEnvBoolWithDefault("LOG_COMPRESS", DefaultLogCompress), "Whether to compress rotated logs")
-	logLevel := flags.String("log-level", getEnvWithDefault("LOG_LEVEL", DefaultLogLevel), "Log level (debug, info, warn, error)")
-	logFormat := flags.String("log-format", getEnvWithDefault("LOG_FORMAT", DefaultLogFormat), "Log format (json, text)")
+	// Logging
+	flags.Bool("log-to-file", getEnvBoolWithDefault("LOG_TO_FILE", DefaultLogToFile), "Whether to log to file")
+	flags.String("log-file", getEnvWithDefault("LOG_FILE_PATH", DefaultLogFilePath), "Log file path")
+	flags.Int("log-max-size", getEnvIntWithDefault("LOG_MAX_SIZE", DefaultLogMaxSize), "Maximum log size in MB")
+	flags.Int("log-max-backups", getEnvIntWithDefault("LOG_MAX_BACKUPS", DefaultLogMaxBackups), "Maximum log backups")
+	flags.Int("log-max-age", getEnvIntWithDefault("LOG_MAX_AGE", DefaultLogMaxAge), "Maximum log age in days")
+	flags.Bool("log-compress", getEnvBoolWithDefault("LOG_COMPRESS", DefaultLogCompress), "Compress rotated logs")
+	flags.String("log-level", getEnvWithDefault("LOG_LEVEL", DefaultLogLevel), "Log level (debug, info, warn, error)")
+	flags.String("log-format", getEnvWithDefault("LOG_FORMAT", DefaultLogFormat), "Log format (json, text)")
 
 	// Parse command line flags from provided args
 	cmd.SetArgs(args)
@@ -137,429 +272,28 @@ func NewConfig(args []string) (*Config, error) {
 		return nil, err
 	}
 
-	// Track flags via cobra's flags API
-
-	// Optional config file: If provided, merge it, but respecting which flags were changed
-	var fileCfg Config
-	if configFilePath != nil && *configFilePath != "" {
-		// Read the file and unmarshal YAML
-		path := *configFilePath
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("error reading config file %s: %w", path, err)
-		}
-		if err := yaml.Unmarshal(data, &fileCfg); err != nil {
-			return nil, fmt.Errorf("error parsing config file %s: %w", path, err)
-		}
-	}
-
-	// Set config from parsed flags
-	// Scan settings - flag overrides file, else file overrides env/default
-	if flags.Changed("package") {
-		config.Scan.PackageName = strings.TrimSpace(*packageName)
-	} else if fileCfg.Scan.PackageName != "" {
-		config.Scan.PackageName = fileCfg.Scan.PackageName
-	} else {
-		config.Scan.PackageName = strings.TrimSpace(*packageName)
-	}
-	if flags.Changed("version") {
-		config.Scan.PackageVersion = *packageVersion
-	} else if fileCfg.Scan.PackageVersion != "" {
-		config.Scan.PackageVersion = fileCfg.Scan.PackageVersion
-	} else {
-		config.Scan.PackageVersion = *packageVersion
-	}
-	if flags.Changed("ecosystem") {
-		config.Scan.PackageEcosystem = *packageEcosystem
-	} else if fileCfg.Scan.PackageEcosystem != "" {
-		config.Scan.PackageEcosystem = fileCfg.Scan.PackageEcosystem
-	} else {
-		config.Scan.PackageEcosystem = *packageEcosystem
-	}
-	if flags.Changed("dir") {
-		config.Scan.DirectoryPath = *dirPath
-	} else if fileCfg.Scan.DirectoryPath != "" {
-		config.Scan.DirectoryPath = fileCfg.Scan.DirectoryPath
-	} else {
-		config.Scan.DirectoryPath = *dirPath
-	}
-	if flags.Changed("ext") {
-		config.Scan.FileExtension = *fileExt
-	} else if fileCfg.Scan.FileExtension != "" {
-		config.Scan.FileExtension = fileCfg.Scan.FileExtension
-	} else {
-		config.Scan.FileExtension = *fileExt
-	}
-	if flags.Changed("concurrency") {
-		config.Scan.Concurrency = *concurrency
-	} else if fileCfg.Scan.Concurrency != 0 {
-		config.Scan.Concurrency = fileCfg.Scan.Concurrency
-	} else {
-		config.Scan.Concurrency = *concurrency
-	}
-	if flags.Changed("db-host") {
-		config.DB.Host = *dbHost
-	} else if fileCfg.DB.Host != "" {
-		config.DB.Host = fileCfg.DB.Host
-	} else {
-		config.DB.Host = *dbHost
-	}
-	if flags.Changed("db-port") {
-		config.DB.Port = *dbPort
-	} else if fileCfg.DB.Port != 0 {
-		config.DB.Port = fileCfg.DB.Port
-	} else {
-		config.DB.Port = *dbPort
-	}
-	if flags.Changed("db-user") {
-		config.DB.User = *dbUser
-	} else if fileCfg.DB.User != "" {
-		config.DB.User = fileCfg.DB.User
-	} else {
-		config.DB.User = *dbUser
-	}
-	// DB password handling: CLI > file content > env/default
-	if flags.Changed("db-password") {
-		config.DB.Password = *dbPassword
-	} else if flags.Changed("db-password-file") {
-		content, err := os.ReadFile(*dbPasswordFile)
-		if err != nil {
-			return nil, fmt.Errorf("error reading db-password-file: %w", err)
-		}
-		config.DB.Password = strings.TrimSpace(string(content))
-	} else if fileCfg.DB.Password != "" {
-		config.DB.Password = fileCfg.DB.Password
-	} else if fileCfg.DB.PasswordFile != "" {
-		content, err := os.ReadFile(fileCfg.DB.PasswordFile)
-		if err != nil {
-			return nil, fmt.Errorf("error reading db-password-file from config file: %w", err)
-		}
-		config.DB.Password = strings.TrimSpace(string(content))
-	} else {
-		config.DB.Password = *dbPassword
-	}
-	if flags.Changed("db-name") {
-		config.DB.Name = *dbName
-	} else if fileCfg.DB.Name != "" {
-		config.DB.Name = fileCfg.DB.Name
-	} else {
-		config.DB.Name = *dbName
-	}
-	if flags.Changed("db-sslmode") {
-		config.DB.SSLMode = *dbSSLMode
-	} else if fileCfg.DB.SSLMode != "" {
-		config.DB.SSLMode = fileCfg.DB.SSLMode
-	} else {
-		config.DB.SSLMode = *dbSSLMode
-	}
-	// DB use flag
-	if flags.Changed("save-db") {
-		config.DB.Use = *useDb
-	} else {
-		if fileCfg.DB.Use {
-			config.DB.Use = fileCfg.DB.Use
-		} else {
-			config.DB.Use = *useDb
-		}
-	}
-	if flags.Changed("osv-api") {
-		config.API.OSVAPI = *osvAPI
-	} else if fileCfg.API.OSVAPI != "" {
-		config.API.OSVAPI = fileCfg.API.OSVAPI
-	} else {
-		config.API.OSVAPI = *osvAPI
-	}
-	// Logging
-	if flags.Changed("log-to-file") {
-		config.Log.ToFile = *logToFile
-	} else if fileCfg.Log.ToFile {
-		config.Log.ToFile = fileCfg.Log.ToFile
-	} else {
-		config.Log.ToFile = *logToFile
-	}
-	if flags.Changed("log-file") {
-		config.Log.FilePath = *logFilePath
-	} else if fileCfg.Log.FilePath != "" {
-		config.Log.FilePath = fileCfg.Log.FilePath
-	} else if *logFilePath == DefaultLogFilePath {
-		config.Log.FilePath = filepath.Clean(DefaultLogFilePath)
-	} else {
-		config.Log.FilePath = *logFilePath
-	}
-	if flags.Changed("log-max-size") {
-		config.Log.MaxSize = *logMaxSize
-	} else if fileCfg.Log.MaxSize != 0 {
-		config.Log.MaxSize = fileCfg.Log.MaxSize
-	} else {
-		config.Log.MaxSize = *logMaxSize
-	}
-	if flags.Changed("log-max-backups") {
-		config.Log.MaxBackups = *logMaxBackups
-	} else if fileCfg.Log.MaxBackups != 0 {
-		config.Log.MaxBackups = fileCfg.Log.MaxBackups
-	} else {
-		config.Log.MaxBackups = *logMaxBackups
-	}
-	if flags.Changed("log-max-age") {
-		config.Log.MaxAge = *logMaxAge
-	} else if fileCfg.Log.MaxAge != 0 {
-		config.Log.MaxAge = fileCfg.Log.MaxAge
-	} else {
-		config.Log.MaxAge = *logMaxAge
-	}
-	if flags.Changed("log-compress") {
-		config.Log.Compress = *logCompress
-	} else if fileCfg.Log.Compress {
-		config.Log.Compress = fileCfg.Log.Compress
-	} else {
-		config.Log.Compress = *logCompress
-	}
-	if flags.Changed("log-level") {
-		config.Log.Level = *logLevel
-	} else if fileCfg.Log.Level != "" {
-		config.Log.Level = fileCfg.Log.Level
-	} else {
-		config.Log.Level = *logLevel
-	}
-	if flags.Changed("log-format") {
-		config.Log.Format = *logFormat
-	} else if fileCfg.Log.Format != "" {
-		config.Log.Format = fileCfg.Log.Format
-	} else {
-		config.Log.Format = *logFormat
-	}
-
-	// Run validations
-	if err := config.Validate(); err != nil {
+	// Load optional config file
+	cfgPath, _ := flags.GetString("config-file")
+	fileCfg, err := loadConfigFile(cfgPath)
+	if err != nil {
 		return nil, err
 	}
 
-	return config, nil
+	return mergeFlags(flags, fileCfg)
 }
 
 // NewConfigFromCobra builds a Config from an existing cobra.Command (flags)
 func NewConfigFromCobra(cmd *cobra.Command) (*Config, error) {
 	flags := cmd.Flags()
-	config := &Config{}
 
-	// Build a minimal fileCfg from provided --config-file
-	configFilePath, _ := flags.GetString("config-file")
-	var fileCfg Config
-	if configFilePath != "" {
-		data, err := os.ReadFile(configFilePath)
-		if err != nil {
-			return nil, fmt.Errorf("error reading config file %s: %w", configFilePath, err)
-		}
-		if err := yaml.Unmarshal(data, &fileCfg); err != nil {
-			return nil, fmt.Errorf("error parsing config file %s: %w", configFilePath, err)
-		}
-	}
-
-	// Read CLI flags (get values); precedence flags > config file > env/default
-	_package, _ := flags.GetString("package")
-	if flags.Changed("package") {
-		config.Scan.PackageName = strings.TrimSpace(_package)
-	} else if fileCfg.Scan.PackageName != "" {
-		config.Scan.PackageName = fileCfg.Scan.PackageName
-	} else {
-		config.Scan.PackageName = _package
-	}
-	_version, _ := flags.GetString("version")
-	if flags.Changed("version") {
-		config.Scan.PackageVersion = _version
-	} else if fileCfg.Scan.PackageVersion != "" {
-		config.Scan.PackageVersion = fileCfg.Scan.PackageVersion
-	} else {
-		config.Scan.PackageVersion = _version
-	}
-	_ecosystem, _ := flags.GetString("ecosystem")
-	if flags.Changed("ecosystem") {
-		config.Scan.PackageEcosystem = _ecosystem
-	} else if fileCfg.Scan.PackageEcosystem != "" {
-		config.Scan.PackageEcosystem = fileCfg.Scan.PackageEcosystem
-	} else {
-		config.Scan.PackageEcosystem = _ecosystem
-	}
-	_dir, _ := flags.GetString("dir")
-	if flags.Changed("dir") {
-		config.Scan.DirectoryPath = _dir
-	} else if fileCfg.Scan.DirectoryPath != "" {
-		config.Scan.DirectoryPath = fileCfg.Scan.DirectoryPath
-	} else {
-		config.Scan.DirectoryPath = _dir
-	}
-	_ext, _ := flags.GetString("ext")
-	if flags.Changed("ext") {
-		config.Scan.FileExtension = _ext
-	} else if fileCfg.Scan.FileExtension != "" {
-		config.Scan.FileExtension = fileCfg.Scan.FileExtension
-	} else {
-		config.Scan.FileExtension = _ext
-	}
-	_concurrency, _ := flags.GetInt("concurrency")
-	if flags.Changed("concurrency") {
-		config.Scan.Concurrency = _concurrency
-	} else if fileCfg.Scan.Concurrency != 0 {
-		config.Scan.Concurrency = fileCfg.Scan.Concurrency
-	} else {
-		config.Scan.Concurrency = _concurrency
-	}
-
-	// DB
-	_dbHost, _ := flags.GetString("db-host")
-	if flags.Changed("db-host") {
-		config.DB.Host = _dbHost
-	} else if fileCfg.DB.Host != "" {
-		config.DB.Host = fileCfg.DB.Host
-	} else {
-		config.DB.Host = _dbHost
-	}
-	_dbPort, _ := flags.GetInt("db-port")
-	if flags.Changed("db-port") {
-		config.DB.Port = _dbPort
-	} else if fileCfg.DB.Port != 0 {
-		config.DB.Port = fileCfg.DB.Port
-	} else {
-		config.DB.Port = _dbPort
-	}
-	_dbUser, _ := flags.GetString("db-user")
-	if flags.Changed("db-user") {
-		config.DB.User = _dbUser
-	} else if fileCfg.DB.User != "" {
-		config.DB.User = fileCfg.DB.User
-	} else {
-		config.DB.User = _dbUser
-	}
-	_dbPassword, _ := flags.GetString("db-password")
-	_dbPasswordFile, _ := flags.GetString("db-password-file")
-	switch {
-	case flags.Changed("db-password"):
-		config.DB.Password = _dbPassword
-	case flags.Changed("db-password-file"):
-		content, err := os.ReadFile(_dbPasswordFile)
-		if err != nil {
-			return nil, fmt.Errorf("error reading db-password-file: %w", err)
-		}
-		config.DB.Password = strings.TrimSpace(string(content))
-	case fileCfg.DB.Password != "":
-		config.DB.Password = fileCfg.DB.Password
-	case fileCfg.DB.PasswordFile != "":
-		content, err := os.ReadFile(fileCfg.DB.PasswordFile)
-		if err != nil {
-			return nil, fmt.Errorf("error reading db-password-file from config file: %w", err)
-		}
-		config.DB.Password = strings.TrimSpace(string(content))
-	default:
-		config.DB.Password = _dbPassword
-	}
-	_dbName, _ := flags.GetString("db-name")
-	if flags.Changed("db-name") {
-		config.DB.Name = _dbName
-	} else if fileCfg.DB.Name != "" {
-		config.DB.Name = fileCfg.DB.Name
-	} else {
-		config.DB.Name = _dbName
-	}
-	_dbSSL, _ := flags.GetString("db-sslmode")
-	if flags.Changed("db-sslmode") {
-		config.DB.SSLMode = _dbSSL
-	} else if fileCfg.DB.SSLMode != "" {
-		config.DB.SSLMode = fileCfg.DB.SSLMode
-	} else {
-		config.DB.SSLMode = _dbSSL
-	}
-	if flags.Changed("save-db") {
-		_use, _ := flags.GetBool("save-db")
-		config.DB.Use = _use
-	} else if fileCfg.DB.Use {
-		config.DB.Use = fileCfg.DB.Use
-	} else {
-		_use, _ := flags.GetBool("save-db")
-		config.DB.Use = _use
-	}
-
-	// API
-	_osvAPI, _ := flags.GetString("osv-api")
-	if flags.Changed("osv-api") {
-		config.API.OSVAPI = _osvAPI
-	} else if fileCfg.API.OSVAPI != "" {
-		config.API.OSVAPI = fileCfg.API.OSVAPI
-	} else {
-		config.API.OSVAPI = _osvAPI
-	}
-
-	// Logging
-	_logToFile, _ := flags.GetBool("log-to-file")
-	if flags.Changed("log-to-file") {
-		config.Log.ToFile = _logToFile
-	} else if fileCfg.Log.ToFile {
-		config.Log.ToFile = fileCfg.Log.ToFile
-	} else {
-		config.Log.ToFile = _logToFile
-	}
-	_logFilePath, _ := flags.GetString("log-file")
-	if flags.Changed("log-file") {
-		config.Log.FilePath = _logFilePath
-	} else if fileCfg.Log.FilePath != "" {
-		config.Log.FilePath = fileCfg.Log.FilePath
-	} else if _logFilePath == DefaultLogFilePath {
-		config.Log.FilePath = filepath.Clean(DefaultLogFilePath)
-	} else {
-		config.Log.FilePath = _logFilePath
-	}
-	_logMaxSize, _ := flags.GetInt("log-max-size")
-	if flags.Changed("log-max-size") {
-		config.Log.MaxSize = _logMaxSize
-	} else if fileCfg.Log.MaxSize != 0 {
-		config.Log.MaxSize = fileCfg.Log.MaxSize
-	} else {
-		config.Log.MaxSize = _logMaxSize
-	}
-	_logMaxBackups, _ := flags.GetInt("log-max-backups")
-	if flags.Changed("log-max-backups") {
-		config.Log.MaxBackups = _logMaxBackups
-	} else if fileCfg.Log.MaxBackups != 0 {
-		config.Log.MaxBackups = fileCfg.Log.MaxBackups
-	} else {
-		config.Log.MaxBackups = _logMaxBackups
-	}
-	_logMaxAge, _ := flags.GetInt("log-max-age")
-	if flags.Changed("log-max-age") {
-		config.Log.MaxAge = _logMaxAge
-	} else if fileCfg.Log.MaxAge != 0 {
-		config.Log.MaxAge = fileCfg.Log.MaxAge
-	} else {
-		config.Log.MaxAge = _logMaxAge
-	}
-	_logCompress, _ := flags.GetBool("log-compress")
-	if flags.Changed("log-compress") {
-		config.Log.Compress = _logCompress
-	} else if fileCfg.Log.Compress {
-		config.Log.Compress = fileCfg.Log.Compress
-	} else {
-		config.Log.Compress = _logCompress
-	}
-	_logLevel, _ := flags.GetString("log-level")
-	if flags.Changed("log-level") {
-		config.Log.Level = _logLevel
-	} else if fileCfg.Log.Level != "" {
-		config.Log.Level = fileCfg.Log.Level
-	} else {
-		config.Log.Level = _logLevel
-	}
-	_logFormat, _ := flags.GetString("log-format")
-	if flags.Changed("log-format") {
-		config.Log.Format = _logFormat
-	} else if fileCfg.Log.Format != "" {
-		config.Log.Format = fileCfg.Log.Format
-	} else {
-		config.Log.Format = _logFormat
-	}
-
-	if err := config.Validate(); err != nil {
+	// Load optional config file
+	cfgPath, _ := flags.GetString("config-file")
+	fileCfg, err := loadConfigFile(cfgPath)
+	if err != nil {
 		return nil, err
 	}
-	return config, nil
+
+	return mergeFlags(flags, fileCfg)
 }
 
 // getEnvWithDefault gets an environment variable or returns a default value if not set
@@ -673,6 +407,17 @@ func (l *LogConfig) Validate() error {
 func (a *APIConfig) Validate() error {
 	if a.OSVAPI == "" {
 		return errors.New("osv api url must be provided")
+	}
+	// Validate URL scheme to prevent sending data to unintended endpoints
+	u, err := url.Parse(a.OSVAPI)
+	if err != nil {
+		return fmt.Errorf("invalid osv api url: %w", err)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf("osv api url must use http or https scheme, got %q", u.Scheme)
+	}
+	if u.Scheme == "http" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" {
+		return fmt.Errorf("osv api url uses insecure http for non-localhost host %q; use https instead", u.Hostname())
 	}
 	return nil
 }

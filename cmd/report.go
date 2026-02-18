@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -19,7 +20,6 @@ var reportCmd = &cobra.Command{
 			return err
 		}
 
-		// Setup logger
 		logConfig := logging.LogConfig{
 			LogToFile:   cfg.Log.ToFile,
 			LogFilePath: cfg.Log.FilePath,
@@ -35,7 +35,6 @@ var reportCmd = &cobra.Command{
 			return err
 		}
 
-		// Connect to DB
 		dbCfg := db.Config{
 			Host:     cfg.DB.Host,
 			Port:     cfg.DB.Port,
@@ -51,13 +50,13 @@ var reportCmd = &cobra.Command{
 		}
 		defer pg.Close()
 
-		// Get limit flag
 		limit, _ := cmd.Flags().GetInt("limit")
 		if limit <= 0 {
 			limit = 10
 		}
 
-		recs, err := pg.GetLatestScans(limit)
+		ctx := context.Background()
+		recs, err := pg.GetLatestScans(ctx, limit)
 		if err != nil {
 			logger.Error("Error fetching latest scans", "error", err)
 			return err
@@ -65,7 +64,6 @@ var reportCmd = &cobra.Command{
 
 		reporter := reporting.NewReporter(logger)
 		for _, r := range recs {
-			// Display each as a structured log
 			reporter.DisplayInfo("%s@%s (%s) - %s - %s", r.PackageName, r.Version, r.Ecosystem, r.VulnID, r.Summary)
 		}
 

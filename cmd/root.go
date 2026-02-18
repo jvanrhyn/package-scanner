@@ -10,10 +10,14 @@ import (
 var rootCmd = &cobra.Command{
 	Use:   "package-scanner",
 	Short: "Package Scanner CLI",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		// Default to running the scan subcommand when no subcommand is provided
-		return scanCmd.RunE(cmd, args)
-	},
+	Long: `Package Scanner scans packages and directories for known vulnerabilities
+using the OSV (Open Source Vulnerabilities) database.
+
+Use a subcommand to get started:
+  package-scanner scan   - Run a vulnerability scan
+  package-scanner tui    - Start the interactive TUI
+  package-scanner report - View saved scan results
+  package-scanner version - Show version information`,
 }
 
 // Execute runs the root command

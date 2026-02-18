@@ -1,10 +1,14 @@
 BIN=go
 OUTPATH=./bin
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
+BUILD_DATE ?= $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
+LDFLAGS=-ldflags "-s -w -X github.com/squarehole/package-scanner/cmd.version=$(VERSION) -X github.com/squarehole/package-scanner/cmd.commit=$(COMMIT) -X github.com/squarehole/package-scanner/cmd.buildDate=$(BUILD_DATE)"
 
 
 .PHONY: build test watch-test bench watch-bench coverage tools lint lint-fix audit outdated weight latest proto-all copy_html copy_css copy_jpeg
 build: create_build_folder copy_env copy_html copy_css copy_jpeg
-	${BIN} build -v -o ${OUTPATH} ./...
+	${BIN} build -v $(LDFLAGS) -o ${OUTPATH} ./...
 
 create_build_folder:
 	@if [ -d "${OUTPATH}" ]; then find "${OUTPATH}" -mindepth 1 -delete; fi

@@ -1,13 +1,16 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	_ "github.com/lib/pq"
 	"github.com/squarehole/package-scanner/pkg/models"
+	"github.com/squarehole/package-scanner/pkg/vuln"
 )
 
 // Config holds database connection configuration
@@ -31,7 +34,7 @@ type VulnerabilityRecord struct {
 	Published      time.Time
 	SeverityRating string
 	FixVersion     string
-	RawResponse    []byte // JSON data
+	RawResponse    []byte // JSON data (populated via scan_runs join)
 	CreatedAt      time.Time
 }
 
@@ -40,21 +43,33 @@ type PostgresDB struct {
 	db *sql.DB
 }
 
-// NewPostgresDB creates a new PostgreSQL database connection
+// NewPostgresDB creates a new PostgreSQL database connection with pooling
 func NewPostgresDB(config Config) (*PostgresDB, error) {
-	// Connection string
-	connStr := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		config.Host, config.Port, config.User, config.Password, config.DBName, config.SSLMode)
+	// Build connection string safely using net/url to avoid injection
+	u := &url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(config.User, config.Password),
+		Host:   fmt.Sprintf("%s:%d", config.Host, config.Port),
+		Path:   config.DBName,
+	}
+	q := u.Query()
+	q.Set("sslmode", config.SSLMode)
+	u.RawQuery = q.Encode()
 
 	// Open a connection
-	db, err := sql.Open("postgres", connStr)
+	db, err := sql.Open("postgres", u.String())
 	if err != nil {
-		return nil, fmt.Errorf("could not connect to PostgreSQL: %v", err)
+		return nil, fmt.Errorf("could not connect to PostgreSQL: %w", err)
 	}
+
+	// Configure connection pool
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
 
 	// Check the connection
 	if err := db.Ping(); err != nil {
-		return nil, fmt.Errorf("could not ping PostgreSQL: %v", err)
+		return nil, fmt.Errorf("could not ping PostgreSQL: %w", err)
 	}
 
 	return &PostgresDB{db: db}, nil
@@ -65,11 +80,23 @@ func (p *PostgresDB) Close() error {
 	return p.db.Close()
 }
 
-// InitializeSchema ensures the necessary tables exist
+// InitializeSchema ensures the necessary tables exist.
+// The scan_runs table stores raw API responses once per scan,
+// avoiding duplication across individual vulnerability rows.
 func (p *PostgresDB) InitializeSchema() error {
 	schema := `
+	CREATE TABLE IF NOT EXISTS scan_runs (
+		id SERIAL PRIMARY KEY,
+		package_name VARCHAR(255) NOT NULL,
+		ecosystem VARCHAR(100) NOT NULL,
+		version VARCHAR(100) NOT NULL,
+		raw_response JSONB,
+		created_at TIMESTAMP DEFAULT NOW()
+	);
+
 	CREATE TABLE IF NOT EXISTS vulnerability_scans (
 		id SERIAL PRIMARY KEY,
+		scan_run_id INTEGER REFERENCES scan_runs(id) ON DELETE CASCADE,
 		package_name VARCHAR(255) NOT NULL,
 		ecosystem VARCHAR(100) NOT NULL,
 		version VARCHAR(100) NOT NULL,
@@ -78,53 +105,21 @@ func (p *PostgresDB) InitializeSchema() error {
 		published TIMESTAMP,
 		severity_rating VARCHAR(50),
 		fix_version VARCHAR(100),
-		raw_response JSONB,
 		created_at TIMESTAMP DEFAULT NOW()
 	);
-	
+
 	CREATE INDEX IF NOT EXISTS idx_vuln_scans_package ON vulnerability_scans(package_name, ecosystem, version);
+	CREATE INDEX IF NOT EXISTS idx_scan_runs_package ON scan_runs(package_name, ecosystem, version);
 	`
 
 	_, err := p.db.Exec(schema)
 	return err
 }
 
-// SaveVulnerabilityResults saves vulnerability scan results to the database
-func (p *PostgresDB) SaveVulnerabilityResults(packageName string, ecosystem string, version string,
+// SaveVulnerabilityResults saves vulnerability scan results to the database.
+// The raw API response is stored once in scan_runs rather than per vulnerability.
+func (p *PostgresDB) SaveVulnerabilityResults(ctx context.Context, packageName string, ecosystem string, version string,
 	vulnerabilities []models.Vulnerability, rawResponse []byte) error {
-
-	// Begin a transaction
-	tx, err := p.db.Begin()
-	if err != nil {
-		slog.Error("Failed to begin database transaction",
-			"error", err,
-			"package", packageName,
-			"ecosystem", ecosystem,
-			"version", version)
-		return err
-	}
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-		}
-	}()
-
-	// Prepare the statement for inserting vulnerability records
-	stmt, err := tx.Prepare(`
-		INSERT INTO vulnerability_scans (
-			package_name, ecosystem, version, vuln_id, summary,
-			published, severity_rating, fix_version, raw_response
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`)
-	if err != nil {
-		slog.Error("Failed to prepare SQL statement",
-			"error", err,
-			"package", packageName,
-			"ecosystem", ecosystem,
-			"version", version)
-		return err
-	}
-	defer stmt.Close()
 
 	// If no vulnerabilities were found, skip writing to the database
 	if len(vulnerabilities) == 0 {
@@ -133,42 +128,81 @@ func (p *PostgresDB) SaveVulnerabilityResults(packageName string, ecosystem stri
 			"ecosystem", ecosystem,
 			"version", version)
 		return nil
-	} else {
-		slog.Info("Writing vulnerability results to database",
+	}
+
+	slog.Info("Writing vulnerability results to database",
+		"package", packageName,
+		"ecosystem", ecosystem,
+		"version", version,
+		"vulnCount", len(vulnerabilities))
+
+	// Begin a transaction
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		slog.Error("Failed to begin database transaction",
+			"error", err,
 			"package", packageName,
 			"ecosystem", ecosystem,
-			"version", version,
-			"vulnCount", len(vulnerabilities))
+			"version", version)
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			tx.Rollback()
+		}
+	}()
 
-		// For each vulnerability, create a record
-		for _, vuln := range vulnerabilities {
-			// Extract fix version
-			fixVersion := findFixVersion(vuln, packageName)
+	// Insert the scan run with the raw response (stored once)
+	var scanRunID int64
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO scan_runs (package_name, ecosystem, version, raw_response)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id
+	`, packageName, ecosystem, version, rawResponse).Scan(&scanRunID)
+	if err != nil {
+		slog.Error("Failed to insert scan run",
+			"error", err,
+			"package", packageName)
+		return fmt.Errorf("insert scan run: %w", err)
+	}
 
-			// Extract severity rating
-			severityRating := getSeverityRating(vuln)
+	// Prepare the statement for inserting vulnerability records
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO vulnerability_scans (
+			scan_run_id, package_name, ecosystem, version, vuln_id, summary,
+			published, severity_rating, fix_version
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`)
+	if err != nil {
+		slog.Error("Failed to prepare SQL statement",
+			"error", err,
+			"package", packageName)
+		return fmt.Errorf("prepare statement: %w", err)
+	}
+	defer stmt.Close()
 
-			// Insert the record
-			_, err = stmt.Exec(
-				packageName,
-				ecosystem,
-				version,
-				vuln.ID,
-				vuln.Summary,
-				vuln.Published,
-				severityRating,
-				fixVersion,
-				rawResponse,
-			)
-			if err != nil {
-				slog.Error("Failed to insert vulnerability record",
-					"error", err,
-					"package", packageName,
-					"ecosystem", ecosystem,
-					"version", version,
-					"vulnID", vuln.ID)
-				return err
-			}
+	// For each vulnerability, create a record
+	for _, v := range vulnerabilities {
+		fixVersion := vuln.FindFixVersion(v, packageName)
+		severityRating := vuln.GetSeverityRating(v)
+
+		_, err = stmt.ExecContext(ctx,
+			scanRunID,
+			packageName,
+			ecosystem,
+			version,
+			v.ID,
+			v.Summary,
+			v.Published,
+			severityRating,
+			fixVersion,
+		)
+		if err != nil {
+			slog.Error("Failed to insert vulnerability record",
+				"error", err,
+				"package", packageName,
+				"vulnID", v.ID)
+			return fmt.Errorf("insert vulnerability %s: %w", v.ID, err)
 		}
 	}
 
@@ -177,10 +211,8 @@ func (p *PostgresDB) SaveVulnerabilityResults(packageName string, ecosystem stri
 	if err != nil {
 		slog.Error("Failed to commit transaction",
 			"error", err,
-			"package", packageName,
-			"ecosystem", ecosystem,
-			"version", version)
-		return err
+			"package", packageName)
+		return fmt.Errorf("commit transaction: %w", err)
 	}
 
 	slog.Info("Successfully wrote vulnerability results to database",
@@ -192,17 +224,19 @@ func (p *PostgresDB) SaveVulnerabilityResults(packageName string, ecosystem stri
 	return nil
 }
 
-// GetLatestScans gets the most recent vulnerability scans
-func (p *PostgresDB) GetLatestScans(limit int) ([]VulnerabilityRecord, error) {
-	rows, err := p.db.Query(`
-		SELECT id, package_name, ecosystem, version, vuln_id, summary, published, 
-		       severity_rating, fix_version, raw_response, created_at
-		FROM vulnerability_scans
-		ORDER BY created_at DESC
+// GetLatestScans gets the most recent vulnerability scans with raw response from scan_runs
+func (p *PostgresDB) GetLatestScans(ctx context.Context, limit int) ([]VulnerabilityRecord, error) {
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT vs.id, vs.package_name, vs.ecosystem, vs.version, vs.vuln_id, vs.summary,
+		       vs.published, vs.severity_rating, vs.fix_version,
+		       COALESCE(sr.raw_response, '{}'::jsonb) as raw_response, vs.created_at
+		FROM vulnerability_scans vs
+		LEFT JOIN scan_runs sr ON vs.scan_run_id = sr.id
+		ORDER BY vs.created_at DESC
 		LIMIT $1
 	`, limit)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query latest scans: %w", err)
 	}
 	defer rows.Close()
 
@@ -223,100 +257,14 @@ func (p *PostgresDB) GetLatestScans(limit int) ([]VulnerabilityRecord, error) {
 			&record.CreatedAt,
 		)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan row: %w", err)
 		}
 		records = append(records, record)
 	}
 
 	if err = rows.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("rows iteration: %w", err)
 	}
 
 	return records, nil
-}
-
-// Helper functions ported from main.go to make this package self-contained
-
-// FindFixVersion returns the fixed version for a given package name in a vulnerability
-func findFixVersion(vuln models.Vulnerability, packageName string) string {
-	for _, affected := range vuln.Affected {
-		if affected.Package.Name == packageName {
-			for _, r := range affected.Ranges {
-				for _, event := range r.Events {
-					if event.Fixed != "" {
-						return event.Fixed
-					}
-				}
-			}
-		}
-	}
-	return "No fix version found"
-}
-
-// GetSeverityRating gets the severity rating as a string from the vulnerability
-func getSeverityRating(vuln models.Vulnerability) string {
-	// Try to get CVSS score first
-	if len(vuln.Severity) > 0 {
-		for _, sev := range vuln.Severity {
-			if sev.Type == "CVSS_V3" {
-				return extractCVSSScore(sev.Score)
-			}
-		}
-	}
-
-	// Fallback to database_specific severity
-	if vuln.DBSpecific.Severity != "" {
-		switch vuln.DBSpecific.Severity {
-		case "CRITICAL":
-			return "9.0+/10"
-		case "HIGH":
-			return "7.0-8.9/10"
-		case "MEDIUM":
-			return "4.0-6.9/10"
-		case "LOW":
-			return "0.1-3.9/10"
-		}
-	}
-
-	return "Unknown"
-}
-
-// Helper function to extract numeric CVSS score from a CVSS string
-func extractCVSSScore(cvssString string) string {
-	// Implementation copied from main.go
-	// CVSS strings are typically in format "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:H"
-	if len(cvssString) == 0 {
-		return "N/A"
-	}
-
-	// Simple heuristic to estimate score out of 10
-	highCount := 0
-	mediumCount := 0
-	lowCount := 0
-
-	if cvssString[0:4] == "CVSS" {
-		// This is a proper CVSS string
-		highCount = countOccurrences(cvssString, ":H")
-		mediumCount = countOccurrences(cvssString, ":M")
-		lowCount = countOccurrences(cvssString, ":L")
-	}
-
-	// Simple heuristic for a score out of 10
-	score := float64(highCount)*3.0 + float64(mediumCount)*2.0 + float64(lowCount)*1.0
-	if score > 10.0 {
-		score = 10.0
-	}
-
-	return fmt.Sprintf("%.1f/10", score)
-}
-
-// countOccurrences counts how many times a substring appears in a string
-func countOccurrences(s, substr string) int {
-	count := 0
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			count++
-		}
-	}
-	return count
 }
