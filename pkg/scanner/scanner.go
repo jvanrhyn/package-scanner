@@ -10,6 +10,32 @@ import (
 	"strings"
 )
 
+// digitPrefixRegex matches strings that begin with a digit, used as a fallback
+// version-segment detector during NuGet filename parsing.
+var digitPrefixRegex = regexp.MustCompile(`^\d+`)
+
+// nugetVersionRegex matches common NuGet version strings embedded in
+// dot-separated filename segments (e.g. 1.0, 1.0.0, 1.0.0.0, 1.0-beta).
+var nugetVersionRegex = regexp.MustCompile(`^\d+(\.\d+)+(-[a-zA-Z0-9.-]+)?$`)
+
+// npmVersionRegex matches a semver-style version suffix in npm tarball names
+// (e.g. package-name-1.2.3.tgz → version "1.2.3" or "1.2.3-beta.1").
+var npmVersionRegex = regexp.MustCompile(`-(\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?)$`)
+
+// javaVersionRegex matches a version segment in Maven jar names
+// (e.g. name-1.2.3.jar, name-1.2.3-SNAPSHOT.jar).
+var javaVersionRegex = regexp.MustCompile(`-(\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?)`)
+
+// caseSensitiveEcosystems is the set of ecosystems where package name casing
+// matters. NuGet is intentionally excluded: idiomatic NuGet names are
+// PascalCase (e.g. Newtonsoft.Json) so any mixed-case name is expected.
+var caseSensitiveEcosystems = map[string]bool{
+	"npm":   true,
+	"PyPI":  true,
+	"Maven": true,
+	"Cargo": true,
+}
+
 // PackageInfo represents extracted package information
 type PackageInfo struct {
 	Name      string
@@ -76,6 +102,21 @@ func (ps *PackageScanner) ScanDirectory(dirPath string) ([]PackageInfo, error) {
 			return nil
 		}
 
+		// MSBuild manifest files (sln, slnx, targets, props, *proj) contain
+		// multiple package references in their content rather than encoding a
+		// single package identity in the filename.
+		if isMSBuildManifest(ps.FileExtension) {
+			pkgs, err := extractPackagesFromManifest(path, ps.FileExtension, ps.logger)
+			if err != nil {
+				ps.logger.Warn("Could not parse manifest file",
+					"path", path,
+					"error", err)
+				return nil
+			}
+			packages = append(packages, pkgs...)
+			return nil
+		}
+
 		// Extract package info from filename - preserve original case
 		pkg, err := ps.ExtractPackageInfo(d.Name())
 		if err != nil {
@@ -107,7 +148,7 @@ func (ps *PackageScanner) ExtractPackageInfo(filename string) (PackageInfo, erro
 
 	switch strings.ToLower(ps.FileExtension) {
 	case "nupkg":
-		name, version, err = parseNuGetPackage(filename)
+		name, version, err = parseNuGetPackage(filename, ps.logger)
 	case "tgz", "tar.gz":
 		name, version, err = parseNpmPackage(filename)
 	case "whl", "egg":
@@ -130,13 +171,14 @@ func (ps *PackageScanner) ExtractPackageInfo(filename string) (PackageInfo, erro
 	}, nil
 }
 
-// parseNuGetPackage extracts name and version from a NuGet package filename
+// parseNuGetPackage extracts name and version from a NuGet package filename.
 // Format: PackageName.Version.nupkg (where PackageName may contain periods)
-func parseNuGetPackage(filename string) (string, string, error) {
-	logger := slog.Default()
-
-	// Remove extension - case insensitive matching but preserve original case
-	base := strings.TrimSuffix(strings.TrimSuffix(filename, ".nupkg"), ".NUPKG")
+func parseNuGetPackage(filename string, logger *slog.Logger) (string, string, error) {
+	// Remove extension case-insensitively, preserving original case of the base name.
+	if !strings.HasSuffix(strings.ToLower(filename), ".nupkg") {
+		return "", "", fmt.Errorf("invalid NuGet package filename format: %s", filename)
+	}
+	base := filename[:len(filename)-len(".nupkg")]
 
 	// NuGet packages use the format PackageName.Version.nupkg or PackageName.Version.Suffix.nupkg
 	// PackageName may contain periods (e.g., Microsoft.AspNetCore.Identity)
@@ -147,10 +189,6 @@ func parseNuGetPackage(filename string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid NuGet package filename format: %s", filename)
 	}
 
-	// Define regex for version pattern that matches common NuGet version formats
-	// This pattern looks for sequences like: 1.0, 1.0.0, 1.0.0.0, 1.0-beta, etc.
-	versionRegex := regexp.MustCompile(`^\d+(\.\d+)+(-[a-zA-Z0-9.-]+)?$`)
-
 	// Find the starting index of the version
 	// We need to identify where the package name ends and the version begins
 	versionStartIndex := -1
@@ -159,7 +197,7 @@ func parseNuGetPackage(filename string) (string, string, error) {
 	// We're looking for the longest consecutive sequence of version-like segments
 	for i := len(parts) - 1; i >= 0; i-- {
 		// Check if this part could be the start of a version
-		if versionRegex.MatchString(strings.Join(parts[i:], ".")) {
+		if nugetVersionRegex.MatchString(strings.Join(parts[i:], ".")) {
 			versionStartIndex = i
 		} else if versionStartIndex != -1 {
 			// If we've already found a version start and this part doesn't match,
@@ -172,7 +210,7 @@ func parseNuGetPackage(filename string) (string, string, error) {
 	if versionStartIndex == -1 {
 		// Try a more lenient approach - look for any segment that starts with a number
 		for i := len(parts) - 1; i >= 0; i-- {
-			if regexp.MustCompile(`^\d+`).MatchString(parts[i]) {
+			if digitPrefixRegex.MatchString(parts[i]) {
 				versionStartIndex = i
 				break
 			}
@@ -200,14 +238,19 @@ func parseNuGetPackage(filename string) (string, string, error) {
 // parseNpmPackage extracts name and version from an NPM package filename
 // Format: package-name-version.tgz
 func parseNpmPackage(filename string) (string, string, error) {
-	// Remove extension - case insensitive matching but preserve original case
-	base := filename
-	base = strings.TrimSuffix(strings.TrimSuffix(base, ".tgz"), ".TGZ")
-	base = strings.TrimSuffix(strings.TrimSuffix(base, ".tar.gz"), ".TAR.GZ")
+	// Remove extension case-insensitively, preserving original case of the base name.
+	lower := strings.ToLower(filename)
+	var base string
+	switch {
+	case strings.HasSuffix(lower, ".tar.gz"):
+		base = filename[:len(filename)-len(".tar.gz")]
+	case strings.HasSuffix(lower, ".tgz"):
+		base = filename[:len(filename)-len(".tgz")]
+	default:
+		return "", "", fmt.Errorf("invalid npm package filename: %s", filename)
+	}
 
-	// NPM packages often use format package-name-version.tgz
-	versionRegex := regexp.MustCompile(`-(\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?)$`)
-	matches := versionRegex.FindStringSubmatch(base)
+	matches := npmVersionRegex.FindStringSubmatch(base)
 
 	if len(matches) < 2 {
 		return "", "", fmt.Errorf("could not extract version from npm package: %s", filename)
@@ -247,9 +290,7 @@ func parseJavaPackage(filename string) (string, string, error) {
 	// Remove extension - case insensitive matching but preserve original case
 	base := strings.TrimSuffix(strings.TrimSuffix(filename, ".jar"), ".JAR")
 
-	// Try to find version pattern in the name
-	versionRegex := regexp.MustCompile(`-(\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?)`)
-	matches := versionRegex.FindStringSubmatch(base)
+	matches := javaVersionRegex.FindStringSubmatch(base)
 
 	if len(matches) < 2 {
 		return "", "", fmt.Errorf("could not extract version from Java package: %s", filename)
@@ -295,6 +336,8 @@ func determineEcosystem(extension string) string {
 	switch strings.ToLower(extension) {
 	case "nupkg":
 		return "NuGet"
+	case "sln", "slnx", "targets", "props", "csproj", "vbproj", "fsproj":
+		return "NuGet"
 	case "tgz", "tar.gz":
 		return "npm"
 	case "whl", "egg":
@@ -312,20 +355,36 @@ func determineEcosystem(extension string) string {
 	}
 }
 
+// isMSBuildManifest returns true for extensions that require parsing file
+// contents to discover NuGet package references, rather than extracting a
+// single package identity from the filename.
+func isMSBuildManifest(ext string) bool {
+	switch strings.ToLower(ext) {
+	case "sln", "slnx", "targets", "props", "csproj", "vbproj", "fsproj":
+		return true
+	}
+	return false
+}
+
+// extractPackagesFromManifest dispatches to the appropriate content-based
+// parser for the given MSBuild-related file extension.
+func extractPackagesFromManifest(path, ext string, logger *slog.Logger) ([]PackageInfo, error) {
+	switch strings.ToLower(ext) {
+	case "sln":
+		return parseSolutionFile(path, logger)
+	case "slnx":
+		return parseSolutionXFile(path, logger)
+	default:
+		// .targets, .props, .csproj, .vbproj, .fsproj
+		return parseProjectFilePackages(path, logger)
+	}
+}
+
 // logCaseSensitivityWarning logs warnings about case-sensitive package ecosystems
 func (ps *PackageScanner) logCaseSensitivityWarning(packageName string, ecosystem string) {
-	// Certain ecosystems are known to be case-sensitive
-	caseSensitiveEcosystems := map[string]bool{
-		"npm":   true,
-		"PyPI":  true,
-		"Maven": true,
-		"Cargo": true,
-		"NuGet": true, // Adding NuGet to the list of case-sensitive ecosystems
-	}
-
 	if caseSensitiveEcosystems[ecosystem] &&
 		(strings.ToLower(packageName) != packageName && strings.ToUpper(packageName) != packageName) {
-		ps.logger.Warn("Case-sensitive package ecosystem",
+		ps.logger.Warn("Mixed-case package name in case-sensitive ecosystem; OSV lookup may fail",
 			"ecosystem", ecosystem,
 			"packageName", packageName)
 	}

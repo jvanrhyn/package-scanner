@@ -5,6 +5,16 @@ All notable changes to the Package Scanner project will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- .NET/MSBuild manifest scanning for `.sln`, `.slnx`, `.csproj`, `.vbproj`, `.fsproj`, `.targets`, and `.props` files
+- Central Package Management (CPM) support: unversioned `<PackageReference>` entries are resolved by walking up the directory tree to find `Directory.Packages.props`
+
+### Fixed
+- `.NET` scanner now collects `<PackageReference>` and `<PackageVersion>` elements nested inside `<Choose>/<When>` conditional blocks (previously silently skipped by struct-based XML unmarshalling)
+- Child `<Version>` elements containing leading/trailing whitespace are now correctly trimmed
+
 ## [1.0.0] - 2025-05-05
 
 ### Added
